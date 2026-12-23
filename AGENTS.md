@@ -53,10 +53,11 @@ Long-term retention (a root collector, off-box copies) belongs to the deployment
 ### Testing
 
 ```bash
-go test -v -race ./pkg/protocol/... ./pkg/audit/...
+go test -v -race ./pkg/protocol/... ./pkg/audit/... ./pkg/ble/...
 ```
 
-Only `pkg/protocol/` and `pkg/audit/` have tests. BLE package requires real hardware.
+`pkg/protocol/`, `pkg/audit/` and `pkg/ble/` have tests. In `pkg/ble/` only the scan/resend ordering in
+`retry.go` is covered, with fakes; everything else there requires real hardware.
 The darwin `pkg/audit` code uses cgo, so it only builds on macOS (the `darwin` CI job).
 `tinygo.org/x/bluetooth` has a broken transitive dependency (`cyw43439`), so `go mod tidy` may fail — test protocol directly.
 
@@ -68,7 +69,7 @@ The darwin `pkg/audit` code uses cgo, so it only builds on macOS (the `darwin` C
 
 ### CI
 
-- `test.yml`: gofmt check, `go vet ./...` + `go build ./...` (Linux, cgo off), `go test` on the protocol and audit packages, a macOS job that builds and tests with cgo on (the darwin audit code), and validates `context7.json` against the Context7 schema
+- `test.yml`: gofmt check, `go vet ./...` + `go build ./...` (Linux, cgo off), `go test` on the protocol, audit and ble packages, a macOS job that builds and tests with cgo on (the darwin audit code), and validates `context7.json` against the Context7 schema
 - `claude-code-review.yml`: Claude Code auto-review on every PR
 - `claude.yml`: Runs Claude Code when an owner/member/collaborator mentions `@claude` in an issue or PR
 - `release.yml`: Binary release on tag push (darwin amd64/arm64, linux amd64/arm64). Darwin binaries embed `cmd/hotwatermat-ble/Info.plist` (`-sectcreate __TEXT __info_plist`) and are signed under its `CFBundleIdentifier` with the maintainer's self-signed certificate from the `MACOS_SIGNING_CERT_P12` and `MACOS_SIGNING_CERT_PASSWORD` secrets; the job fails without them. A binary launched by launchd gets Bluetooth permission in its own name, and macOS checks that grant against the identifier and the certificate, so it survives updates. Keep the plist and the signing identifier in sync, and do not change the identifier or the certificate lightly: either change makes every launchd user approve again.

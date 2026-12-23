@@ -39,8 +39,8 @@ jobs:
         env:
           CGO_ENABLED: "0"
 
-      - name: Test protocol and audit
-        run: go test -v -race ./pkg/protocol/... ./pkg/audit/...
+      - name: Test protocol, audit and ble
+        run: go test -v -race ./pkg/protocol/... ./pkg/audit/... ./pkg/ble/...
 
   # The darwin audit code (os_log) needs cgo and only builds on macOS, the same way the
   # release build does. Build everything and run the audit tests there.

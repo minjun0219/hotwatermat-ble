@@ -294,12 +294,10 @@ func (c *Client) connectBLE() error {
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		c.debugf("Scanning for device %s... (attempt %d/%d)", c.address, attempt, maxRetries)
 
-		found := make(chan struct{})
-		var once sync.Once // close(found)를 1회만 실행하도록 보호
-		scanDone := make(chan error, 1)
-
-		go func() {
-			scanDone <- adapter.Scan(func(a *bluetooth.Adapter, result bluetooth.ScanResult) {
+		// 10초 안에 찾지 못하면 스캔을 멈추고 다시 시도
+		found, err := scanUntilFound(10*time.Second, func(report func()) error {
+			var once sync.Once // 같은 기기가 여러 번 보여도 처음 것만 씀
+			return adapter.Scan(func(_ *bluetooth.Adapter, result bluetooth.ScanResult) {
 				// 주소가 지정된 경우 주소만 매칭, 없으면 이름으로 폴백
 				matched := false
 				if hasAddress {
@@ -308,43 +306,23 @@ func (c *Client) connectBLE() error {
 					matched = result.LocalName() == protocol.BLEDeviceName
 				}
 				if matched {
-					targetAddr = result.Address
-					a.StopScan()
-					once.Do(func() { close(found) })
+					once.Do(func() {
+						targetAddr = result.Address
+						report()
+					})
 				}
 			})
-		}()
-
-		// 10초 타임아웃으로 StopScan 강제 호출
-		timer := time.NewTimer(10 * time.Second)
-		select {
-		case <-found:
-			timer.Stop()
-			<-scanDone // Scan 고루틴 종료 대기
+		}, adapter.StopScan)
+		if err != nil {
+			// 권한/어댑터 에러 등
+			return fmt.Errorf("scan: %w", err)
+		}
+		if found {
 			goto deviceFound
-		case scanErr := <-scanDone:
-			// Scan이 조기 종료 (권한/어댑터 에러 등)
-			timer.Stop()
-			if scanErr != nil {
-				return fmt.Errorf("scan: %w", scanErr)
-			}
-			// StopScan으로 인한 정상 종료 — found 확인
-			select {
-			case <-found:
-				goto deviceFound
-			default:
-				if attempt < maxRetries {
-					c.debugf("Device not found, retrying in 2s...")
-					time.Sleep(2 * time.Second)
-				}
-			}
-		case <-timer.C:
-			adapter.StopScan()
-			<-scanDone // Scan 고루틴 종료 대기
-			if attempt < maxRetries {
-				c.debugf("Device not found, retrying in 2s...")
-				time.Sleep(2 * time.Second)
-			}
+		}
+		if attempt < maxRetries {
+			c.debugf("Device not found, retrying in 2s...")
+			time.Sleep(2 * time.Second)
 		}
 	}
 	return fmt.Errorf("%w after %d attempts\n\nPossible causes:\n  - Official app is still connected (force close it first)\n  - Mat is powered off and not advertising (press any button on the remote)\n  - Device is out of BLE range", ErrDeviceNotFound, maxRetries)
@@ -705,19 +683,12 @@ func (c *Client) sendHeatConfirm(label string, st *protocol.Status, side, leftTg
 // 반영 여부는 호출하는 쪽이 STATUS로 확인합니다.
 func (c *Client) writeConfirm(label string, st *protocol.Status, timeout time.Duration, ok func(*protocol.Status) bool, build func(*protocol.Status) [protocol.PacketSize]byte) error {
 	name := label
-	for attempt := 1; ; attempt++ {
-		if err := c.writePacket(name, build(st)); err != nil {
-			return err
-		}
-		after, done := c.waitStatus(timeout, ok)
-		if done || attempt == maxSendAttempts {
-			return nil
-		}
-		if after != nil {
-			st = after
-		}
+	return sendUntil(st, func(st *protocol.Status) error {
+		return c.writePacket(name, build(st))
+	}, func(attempt int) (*protocol.Status, bool) {
 		name = fmt.Sprintf("%s (retry %d)", label, attempt)
-	}
+		return c.waitStatus(timeout, ok)
+	})
 }
 
 // maxSendAttempts는 반영되지 않은 명령을 보내는 최대 횟수입니다 (처음 1번 + 재전송 2번).
@@ -808,16 +779,17 @@ func (c *Client) waitStatus(timeout time.Duration, ok func(*protocol.Status) boo
 
 // PowerOn은 매트의 전원을 켭니다.
 //
+// STATUS로 켜진 것을 확인하고, 확인되지 않으면 최대 maxSendAttempts번까지 다시 보냅니다 (writeConfirm 참고).
+// 켜기와 끄기는 코드가 따로라서(byte[6] 0x2B, 0xAB) 다시 보내도 상태가 뒤집히지 않습니다.
+// 끝내 켜지지 않아도 오류로 끝내지 않습니다. 반영 여부는 호출하는 쪽이 STATUS로 확인합니다 (on --verify).
+//
 // 가능하면 현재 STATUS의 온도 데이터를 포함하여 전원 ON 명령을 보냅니다.
 // STATUS를 아직 받지 못한 경우(연결 직후 등)에는 온도를 0으로 설정하여 전송합니다.
 func (c *Client) PowerOn() error {
-	leftCur, rightCur := c.currentTempsRaw()
-	pkt := protocol.BuildPowerOn(leftCur, rightCur)
-	c.debugf("POWER ON: %s", protocol.FormatPacket(pkt[:]))
-	if err := c.write(pkt[:]); err != nil {
-		return fmt.Errorf("write power_on command: %w", err)
-	}
-	return nil
+	on := func(s *protocol.Status) bool { return !s.PoweredOff }
+	return c.writeConfirm("POWER ON", c.statusForPower(), applyTimeout, on, func(st *protocol.Status) [protocol.PacketSize]byte {
+		return protocol.BuildPowerOn(currentTempsRaw(st))
+	})
 }
 
 // PowerOff는 매트의 전원을 끕니다.
@@ -825,23 +797,29 @@ func (c *Client) PowerOn() error {
 // 전원을 끈 후에도 매트는 BLE 광고를 계속하므로,
 // BLE를 통해 다시 전원을 켤 수 있습니다 (물리 버튼 불필요).
 //
-// PowerOn과 마찬가지로, STATUS 미수신 시 온도를 0으로 폴백합니다.
+// 끄기 명령을 보낸 뒤에도 STATUS가 켜짐으로 읽힌 적이 있어, PowerOn과 같이 꺼진 것을 확인하고 다시 보냅니다.
+// STATUS 미수신 시 온도를 0으로 폴백하는 것도 같습니다.
 func (c *Client) PowerOff() error {
-	leftCur, rightCur := c.currentTempsRaw()
-	pkt := protocol.BuildPowerOff(leftCur, rightCur)
-	c.debugf("POWER OFF: %s", protocol.FormatPacket(pkt[:]))
-	if err := c.write(pkt[:]); err != nil {
-		return fmt.Errorf("write power_off command: %w", err)
-	}
-	return nil
+	off := func(s *protocol.Status) bool { return s.PoweredOff }
+	return c.writeConfirm("POWER OFF", c.statusForPower(), applyTimeout, off, func(st *protocol.Status) [protocol.PacketSize]byte {
+		return protocol.BuildPowerOff(currentTempsRaw(st))
+	})
 }
 
-// currentTempsRaw는 전원 명령에 넣을 현재 온도 원시 바이트(왼쪽, 오른쪽)를 반환합니다.
-// 3초 안에 STATUS를 받지 못하면(연결 직후 등) 0, 0을 반환합니다. 전원 명령은 0이어도 동작합니다.
-func (c *Client) currentTempsRaw() (left, right byte) {
+// statusForPower는 전원 명령에 넣을 현재 온도를 읽을 STATUS를 반환합니다. 3초 안에 받지 못하면 nil입니다.
+func (c *Client) statusForPower() *protocol.Status {
 	st, err := c.GetStatus(3 * time.Second)
 	if err != nil {
 		c.debugf("No STATUS yet, sending power command with zero temperatures")
+		return nil
+	}
+	return st
+}
+
+// currentTempsRaw는 전원 명령에 넣을 현재 온도 원시 바이트(왼쪽, 오른쪽)를 반환합니다.
+// STATUS가 없으면(연결 직후 등) 0, 0을 반환합니다. 전원 명령은 0이어도 동작합니다.
+func currentTempsRaw(st *protocol.Status) (left, right byte) {
+	if st == nil {
 		return 0, 0
 	}
 	return st.LeftCurrentRaw, st.RightCurrentRaw

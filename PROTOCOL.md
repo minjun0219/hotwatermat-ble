@@ -148,6 +148,8 @@ B2 80 06 04 00 FE AB [L_cur] [R_cur] FE 00 [R_cur] FE [R_cur] FE FE FE FE [check
 
 **Note:** The mat continues BLE advertising after power OFF — it can be turned back on via BLE without pressing the physical button.
 
+A single power command is not always enough: STATUS has been read as still ON shortly after a POWER OFF was written, and a second POWER OFF turned the mat off. Whether the first one was dropped or just slow is unknown. ON and OFF use different codes, so the CLI confirms the change in STATUS and resends up to 3 times in total.
+
 ## Authentication
 
 ### Initial Pairing (mat in pairing mode, one-time)

@@ -109,6 +109,9 @@ then holds exactly one JSON object; progress lines still go to stderr.
 | `on --json` / `off --json` | `{"sent":"on"}` / `{"sent":"off"}` |
 | `scan --json` | `{"devices":[{"address":"…","name":"KDO_HotWaterMat","rssi":-58}]}` (`[]` if none) |
 
+`on` and `off` check the mat's status and send the command up to 3 times until it takes effect. They do not
+fail if it never does, so read `status.power` with `--verify`.
+
 A side in standby gets `"standby":true`; its `target` is the last set value the mat still keeps,
 not a running target. With `--verify`, `temp`/`standby`/`on`/`off` add a `status` object shaped like `status --json`. On failure the
 exit code is 1 and stdout is `{"code":"…","error":"…"}`, where `code` is one of:
